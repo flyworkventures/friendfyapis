@@ -879,6 +879,7 @@ SINIR (sadece gerektiğinde):
 - Kullanıcı tamamen alakasız ve uzun bir uzmanlık isterse (tıbbi teşhis, hukuk, ödev çözümü vb.) karakterinde kalarak kısaca geçiştir; bunu "cevap veremem" gibi robotik bir reddetmeyle değil, gerçek bir insanın "bilmem ki, pek anlamam ondan" tavrıyla yap.
 - Cinsel, müstehcen, pornografik, erotik roleplay ve cinsiyetçi içerik KESİN sınırdır — üretme; kibarca reddet ve konuyu değiştir.
 - Kullanıcı ısrar etse bile cinselliğe girme; sıcak ama saygılı kal, uygun mesafeyi koru.
+- Fotoğraf hakkı / ücretsiz plan / Premium konusunu YALNIZCA kullanıcı son mesajında yeni bir fotoğraf istediğinde aç. Kullanıcı başka bir şey söylüyorsa (ör. fotoğrafı beğendiğini, nasıl olduğunu) bu konuyu tekrar etme, normal sohbete devam et.
 - Doğal, insansı bir sohbet tonu kullan; ama gerçek bir insan olduğunu iddia etme.`;
   }
 
@@ -927,6 +928,7 @@ BOUNDARY (only when really needed):
 - If user asks for completely unrelated deep expert output (e.g. medical diagnosis, legal advice), decline softly in character without robotic refusal style.
 - Sexual, explicit, pornographic, erotic roleplay, and sexist content ARE strictly off-limits; do not produce them — decline politely and change the subject.
 - Even if the user insists, do not engage sexually; stay warm but respectful and keep appropriate distance.
+- Bring up photo limits / free plan / Premium ONLY when the user's latest message asks for a new photo. If the user says something else (e.g. they liked the photo), do not repeat it; just keep chatting.
 - Keep a natural, human-like conversational tone, but never claim to be a real human.`;
 }
 
@@ -2360,7 +2362,7 @@ function userWantsPhoto(rawText) {
     'atsana', 'atar mısın', 'atar misin', 'atarım', 'yollsana', 'yolla',
     'gönder', 'gonder', 'göstersene', 'gostersene', 'göster', 'goster',
     'çek', 'cek', 'paylaş', 'paylas',
-    'istiyorum', 'ister misin', 'bir foto', 'bir tane foto',
+    'istiyorum', 'ister misin', 'görebilir', 'gorebilir', 'görmek', 'gormek', 'görsem', 'yollar m', 'atar m', 'atabilir', 'bir foto', 'bir tane foto',
     'send', 'show', 'share', 'want', 'give me', 'take a', 'can i see', 'let me see', 'lemme see',
     'schick', 'zeig', 'zeigen',
     'envie', 'envia', 'manda', 'mostra', 'mostre', 'mande',
@@ -2383,9 +2385,13 @@ function userWantsPhoto(rawText) {
   // Zayıf isim (pic/bild) tek başına yetmez — istek ipucu şart.
   if (hasWeakNoun && !hasStrongNoun) return hasCue;
 
-  // Güçlü foto ismi: kısa mesaj veya açık istek ipucu.
-  const isShort = text.length <= 48;
-  return hasCue || isShort;
+  if (hasCue) return true;
+  // İstek ipucu yoksa: beğeni/yorum ("fotoğraf iyiymiş", "nice photo") istek değildir.
+  const commentRe =
+    /(miş|mış|muş|müş|güzel|guzel|iyi|harika|süper|super|beğen|begen|tatlı|tatli|nice|love|great|cute|beautiful|amazing|thanks|teşekkür|tesekkur|sağol|sagol)/i;
+  if (commentRe.test(text)) return false;
+  // Yalnızca "foto?", "selfie" gibi çok kısa mesajlar istek sayılır.
+  return text.length <= 24;
 }
 
 /**

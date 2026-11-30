@@ -794,6 +794,47 @@ router.post('/check-mail', async (req, res) => {
 
 const middleware = require('../middleware/checkAuth');
 
+const { uploadBufferToBunny } = require('../lib/bunnyStorage');
+const {
+    createMulterUpload: createProfileMulterUpload,
+    hasMulterPayload: hasProfileMulterPayload,
+    readMulterFileBuffer: readProfileMulterFileBuffer,
+} = require('../lib/multerUpload');
+const profilePhotoUpload = createProfileMulterUpload({
+    limits: { fileSize: 10 * 1024 * 1024 },
+});
+
+// Profil fotoğrafını CDN'e yükler ve kullanıcıya yazar. Bunny anahtarı
+// istemcide tutulmasın diye yükleme sunucu üzerinden yapılır.
+router.post('/upload-profile-photo', middleware, profilePhotoUpload.single('photo'), async (req, res) => {
+    try {
+        const userId = req.body?.userId;
+        if (!userId) {
+            return res.status(400).json({ success: false, msg: 'User ID is required' });
+        }
+        const authCheck = assertJwtMatchesUserId(req, userId);
+        if (!authCheck.ok) {
+            return res.status(authCheck.status).json(authCheck.json);
+        }
+        if (!hasProfileMulterPayload(req.file)) {
+            return res.status(400).json({ success: false, msg: 'photo is required' });
+        }
+        const buffer = await readProfileMulterFileBuffer(req.file);
+        if (!buffer) {
+            return res.status(400).json({ success: false, msg: 'photo is required' });
+        }
+        const mime = req.file.mimetype || 'image/jpeg';
+        const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+        const remotePath = `profiles/${userId}_${Date.now()}.${ext}`;
+        const photoURL = await uploadBufferToBunny(buffer, remotePath, mime);
+        await query('UPDATE `users` SET photoURL = ? WHERE id = ?', [photoURL, userId]);
+        return res.status(200).json({ success: true, photoURL });
+    } catch (error) {
+        console.error('upload-profile-photo error:', error);
+        return res.status(500).json({ success: false, msg: 'Server error' });
+    }
+});
+
 router.post('/update-profile', middleware, async (req, res) => {
     try {
         const {
