@@ -27,6 +27,7 @@ const {
   jwtUserId,
 } = require('./lib/dailyUsageLimits');
 const { assertJwtMatchesUserId } = require('./lib/assertJwtUserId');
+const { normalizeReport, insertReport, alertChildSafety } = require('./lib/reportService');
 const { loadUnreadInfo } = require('./lib/conversationUnread');
 const { scheduleProactivePush } = require('../services/oneSignalPush');
 const { insertScheduledInboxNotification } = require('./lib/notificationInbox');
@@ -1675,27 +1676,31 @@ router.post('/send-image-message', middleware, upload.fields([
 });
 
 
-// Report Conversation
+// Report Conversation — uygulama içi bildirim (Google Play Child Safety).
+// conversationId/botId/description opsiyonel: Ayarlar'dan ve sohbeti olmayan
+// karakter profilinden de bildirim yapılabilir. Bkz. routes/lib/reportService.js
 router.post('/report-conversation', middleware, async (req, res) => {
   try {
-    const { userId, conversationId, botId, reason, description } = req.body;
+    const auth = assertJwtMatchesUserId(req, req.body?.userId);
+    if (!auth.ok) return res.status(auth.status).json(auth.json);
 
-    if (!userId || !conversationId || !reason || !description) {
-      return res.status(400).json({ 
-        msg: "Missing required fields", 
-        success: false 
-      });
+    const normalized = normalizeReport(req.body || {}, Number(auth.jwtUserId));
+    if (!normalized.ok) {
+      return res.status(400).json({ msg: normalized.msg, success: false });
+    }
+    const report = normalized.report;
+
+    const reportId = await insertReport(report);
+    if (report.flagged) {
+      // Yanıtı bekletme; uyarı başarısız olsa da kayıt tamam.
+      alertChildSafety(report, reportId).catch(() => {});
     }
 
-    // Insert report into database
-    await getQuery(
-      "INSERT INTO `reports` (`userId`, `conversationId`, `botId`, `reason`, `description`, `status`, `created_at`) VALUES (?, ?, ?, ?, ?, 'pending', NOW())",
-      [userId, conversationId, botId, reason, description]
-    );
-
-    res.status(200).json({ 
-      msg: "Report submitted successfully", 
-      success: true 
+    res.status(200).json({
+      msg: "Report submitted successfully",
+      success: true,
+      reportId,
+      priority: report.priority,
     });
   } catch (error) {
     console.error("report-conversation error:", error);
