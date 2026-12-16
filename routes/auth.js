@@ -337,6 +337,18 @@ router.post('/login', async (req, res) => {
             }
             const user = sqlQuery[0];
             if (!user.password) {
+                // Google/Apple ile açılmış, şifresi olmayan hesap: istemci
+                // "şifre yanlış" yerine doğru giriş yöntemini gösterebilsin.
+                const provider = ['google', 'apple'].includes(user.credential)
+                    ? user.credential
+                    : null;
+                if (provider) {
+                    return res.status(409).json({
+                        msg: 'Account uses social sign-in',
+                        code: 'SOCIAL_ACCOUNT',
+                        provider,
+                    });
+                }
                 return res.status(404).json({ msg: 'Invalid credentials' });
             }
             const isMatch = await bcrypt.compare(password, user.password);
