@@ -361,6 +361,56 @@ async function pickCharacter(row, lang, { translate = false } = {}) {
     return characterFallback(row.gender, lang);
 }
 
+
+// Arka plan çevirisi: istek beklemez, sonuç bellekte tutulur ve bir sonraki
+// listelemede kullanılır. Kullanıcı karakterlerinin çoğunda yalnızca Türkçe
+// açıklama/meslek olduğundan diğer dillerde Türkçe görünüyordu.
+const bgTranslated = new Map();
+const bgPending = new Set();
+
+async function translateShort(text, targetLang, kind) {
+    const apiKey = process.env.OPENAI_API_KEY;
+    if (!apiKey) return null;
+    const model = process.env.AGENT_TRANSLATION_MODEL || process.env.CHAT_REPLY_MODEL || 'gpt-4o-mini';
+    const targetName = LANG_NAMES[targetLang] || targetLang;
+    const instruction = kind === 'job'
+        ? `Translate this job title into ${targetName}. Return only the job title.`
+        : `Translate the following AI character description into ${targetName}. Preserve tone, personality, and length. Return only the translation.`;
+    const response = await axios.post(
+        'https://api.openai.com/v1/chat/completions',
+        {
+            model,
+            temperature: 0.2,
+            max_tokens: kind === 'job' ? 20 : 220,
+            messages: [
+                { role: 'system', content: instruction },
+                { role: 'user', content: text }
+            ]
+        },
+        { headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, timeout: 12000 }
+    );
+    return response.data?.choices?.[0]?.message?.content?.trim() || null;
+}
+
+function bgTranslate(text, lang, kind, gender) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed || lang === 'tr') return null;
+    const key = `${kind}:${lang}:${trimmed}`;
+    if (bgTranslated.has(key)) return bgTranslated.get(key);
+    if (!bgPending.has(key) && bgPending.size < 200) {
+        bgPending.add(key);
+        translateShort(trimmed, lang, kind)
+            .then((out) => {
+                if (out) {
+                    bgTranslated.set(key, kind === 'job' ? out : applyGenderPronouns(out, lang, gender));
+                }
+            })
+            .catch((e) => console.warn('[agentLocalization] bg translate failed:', e.message))
+            .finally(() => bgPending.delete(key));
+    }
+    return null;
+}
+
 async function localizeAgentRow(row, lang, options = {}) {
     const normalizedLang = normalizeLang(lang);
     const translate = options.translate === true;
@@ -387,6 +437,26 @@ async function localizeAgentRow(row, lang, options = {}) {
     } else {
         out.character = pickCharacterSync(row, normalizedLang);
         out.speakingStyle = pickSpeakingStyleSync(row, normalizedLang);
+    }
+
+    if (normalizedLang !== 'tr') {
+        if (out.character && looksTurkish(out.character)) {
+            const tr = bgTranslate(out.character, normalizedLang, 'character', row.gender);
+            if (tr) {
+                out.character = tr;
+                out[`character_${normalizedLang}`] = tr;
+            }
+        }
+        const jobCol = `job_${normalizedLang}`;
+        const hasJob = row[jobCol] && String(row[jobCol]).trim();
+        const enJob = normalizedLang === 'en' ? null : row.job_en;
+        if (!hasJob && !(enJob && String(enJob).trim()) && row.job_tr) {
+            const tr = bgTranslate(row.job_tr, normalizedLang, 'job');
+            if (tr) out[jobCol] = tr;
+        } else if (!hasJob && enJob && String(enJob).trim()) {
+            const tr = bgTranslate(enJob, normalizedLang, 'job');
+            if (tr) out[jobCol] = tr;
+        }
     }
 
     // Yalnızca sistem karakterlerinin (system 1/2) isimlerini dile özgü hale getir.

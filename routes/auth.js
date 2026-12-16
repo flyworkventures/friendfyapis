@@ -20,7 +20,7 @@ const {
 } = require('./lib/membershipsSync');
 const { assertJwtMatchesUserId } = require('./lib/assertJwtUserId');
 const { allocateUniqueReferralCode } = require('./lib/referralCode');
-const { serializeOnboardingAnswers } = require('./lib/onboardingAnswers');
+const { serializeOnboardingAnswers, parseOnboardingAnswers } = require('./lib/onboardingAnswers');
 
 // Token süreleri: access uzun (uygulama güncellemesine kadar sorunsuz kullanım)
 const ACCESS_TOKEN_EXPIRY = '365d';   // 1 yıl
@@ -337,6 +337,18 @@ router.post('/login', async (req, res) => {
             }
             const user = sqlQuery[0];
             if (!user.password) {
+                // Google/Apple ile açılmış, şifresi olmayan hesap: istemci
+                // "şifre yanlış" yerine doğru giriş yöntemini gösterebilsin.
+                const provider = ['google', 'apple'].includes(user.credential)
+                    ? user.credential
+                    : null;
+                if (provider) {
+                    return res.status(409).json({
+                        msg: 'Account uses social sign-in',
+                        code: 'SOCIAL_ACCOUNT',
+                        provider,
+                    });
+                }
                 return res.status(404).json({ msg: 'Invalid credentials' });
             }
             const isMatch = await bcrypt.compare(password, user.password);
@@ -424,14 +436,19 @@ router.post('/guest-login', async (req, res) => {
             const birthdateForDb = onboarding.birthdate
                 ? formatDateForMySQL(onboarding.birthdate)
                 : formatDateForMySQL(defaultBirthdateIso);
-            const hobbies = serializeHobbiesForDb(onboarding.hobbies);
+            // `hobbies` ve `country` NOT NULL: boş değerlere düşür.
+            const hobbies = serializeHobbiesForDb(onboarding.hobbies) ?? '[]';
+            const country = String(onboarding.country || '').trim().slice(0, 64);
 
             try {
                 const referralCode = await allocateUniqueReferralCode();
-                await query(
-                    "INSERT INTO `users` (`username`, `email`, `password`, `token`, `accountCreatedDate`, `birthdate`, `memberships`, `ownAgents`, `verificated`, `credential`, `guest_device_id`, `refreshToken`, `phoneNumber`, `lastLogins`, `gender`, `hobbies`, `referral_code`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                    [username, email, null, null, nowIso, birthdateForDb, null, null, 1, "guest", normalizedDeviceId, null, null, null, gender, hobbies, referralCode]
+                const inserted = await query(
+                    "INSERT INTO `users` (`username`, `email`, `password`, `token`, `accountCreatedDate`, `birthdate`, `memberships`, `ownAgents`, `verificated`, `credential`, `guest_device_id`, `refreshToken`, `phoneNumber`, `lastLogins`, `gender`, `hobbies`, `country`, `referral_code`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    [username, email, null, null, nowIso, birthdateForDb, null, null, 1, "guest", normalizedDeviceId, null, null, null, gender, hobbies, country, referralCode]
                 );
+                if (inserted !== true) {
+                    console.error('[guest-login] user insert failed');
+                }
             } catch (insertErr) {
                 // Race: aynı deviceId ile paralel insert → mevcut kaydı al.
                 const raceRows = await getQuery(
@@ -486,6 +503,18 @@ router.post('/guest-login', async (req, res) => {
             if (onboarding.birthdate) {
                 updates.push('`birthdate` = ?');
                 params.push(formatDateForMySQL(onboarding.birthdate));
+            }
+            // Kayıt soruları cevapları (AI arkadaş ismi dahil): mevcutla birleştir.
+            if (onboarding.answers && typeof onboarding.answers === 'object') {
+                const incoming = serializeOnboardingAnswers({ onboardingAnswers: onboarding.answers });
+                if (incoming) {
+                    const merged = {
+                        ...(parseOnboardingAnswers(userRow.onboarding_answers) || {}),
+                        ...JSON.parse(incoming),
+                    };
+                    updates.push('`onboarding_answers` = ?');
+                    params.push(JSON.stringify(merged));
+                }
             }
             if (updates.length) {
                 params.push(userRow.id);
@@ -776,6 +805,47 @@ router.post('/check-mail', async (req, res) => {
 
 
 const middleware = require('../middleware/checkAuth');
+
+const { uploadBufferToBunny } = require('../lib/bunnyStorage');
+const {
+    createMulterUpload: createProfileMulterUpload,
+    hasMulterPayload: hasProfileMulterPayload,
+    readMulterFileBuffer: readProfileMulterFileBuffer,
+} = require('../lib/multerUpload');
+const profilePhotoUpload = createProfileMulterUpload({
+    limits: { fileSize: 10 * 1024 * 1024 },
+});
+
+// Profil fotoğrafını CDN'e yükler ve kullanıcıya yazar. Bunny anahtarı
+// istemcide tutulmasın diye yükleme sunucu üzerinden yapılır.
+router.post('/upload-profile-photo', middleware, profilePhotoUpload.single('photo'), async (req, res) => {
+    try {
+        const userId = req.body?.userId;
+        if (!userId) {
+            return res.status(400).json({ success: false, msg: 'User ID is required' });
+        }
+        const authCheck = assertJwtMatchesUserId(req, userId);
+        if (!authCheck.ok) {
+            return res.status(authCheck.status).json(authCheck.json);
+        }
+        if (!hasProfileMulterPayload(req.file)) {
+            return res.status(400).json({ success: false, msg: 'photo is required' });
+        }
+        const buffer = await readProfileMulterFileBuffer(req.file);
+        if (!buffer) {
+            return res.status(400).json({ success: false, msg: 'photo is required' });
+        }
+        const mime = req.file.mimetype || 'image/jpeg';
+        const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+        const remotePath = `profiles/${userId}_${Date.now()}.${ext}`;
+        const photoURL = await uploadBufferToBunny(buffer, remotePath, mime);
+        await query('UPDATE `users` SET photoURL = ? WHERE id = ?', [photoURL, userId]);
+        return res.status(200).json({ success: true, photoURL });
+    } catch (error) {
+        console.error('upload-profile-photo error:', error);
+        return res.status(500).json({ success: false, msg: 'Server error' });
+    }
+});
 
 router.post('/update-profile', middleware, async (req, res) => {
     try {
@@ -1182,6 +1252,39 @@ function longestRun(dateSet) {
     }
     return best;
 }
+
+// Onboarding'de AI arkadaşa verilen isim: users.onboarding_answers içine
+// companionName + companionAgentId olarak birleştirilir. Sohbet talimatı ve
+// uygulama bu karakteri bu isimle gösterir.
+router.post('/companion-nickname', middleware, async (req, res) => {
+    try {
+        const { userId, agentId, name } = req.body || {};
+        if (!userId) {
+            return res.status(400).json({ success: false, msg: 'User ID is required' });
+        }
+        const authCheck = assertJwtMatchesUserId(req, userId);
+        if (!authCheck.ok) {
+            return res.status(authCheck.status).json(authCheck.json);
+        }
+        const botId = Number(agentId);
+        const nickname = String(name || '').trim().slice(0, 25);
+        if (!Number.isInteger(botId) || botId <= 0 || !nickname) {
+            return res.status(400).json({ success: false, msg: 'agentId and name are required' });
+        }
+        const rows = await getQuery('SELECT onboarding_answers FROM `users` WHERE id = ? LIMIT 1', [userId]);
+        if (!rows?.length) {
+            return res.status(404).json({ success: false, msg: 'User not found' });
+        }
+        const answers = parseOnboardingAnswers(rows[0].onboarding_answers) || {};
+        answers.companionName = nickname;
+        answers.companionAgentId = botId;
+        await query('UPDATE `users` SET onboarding_answers = ? WHERE id = ?', [JSON.stringify(answers), userId]);
+        return res.status(200).json({ success: true, companionName: nickname, companionAgentId: botId });
+    } catch (error) {
+        console.error('companion-nickname error:', error);
+        return res.status(500).json({ success: false, msg: 'Server error' });
+    }
+});
 
 router.post('/mystery-progress', middleware, async (req, res) => {
     try {
